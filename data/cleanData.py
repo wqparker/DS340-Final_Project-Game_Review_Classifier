@@ -11,9 +11,13 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 
+# =============================================================================
+# MAIN DATA LOADING FUNCTION
+# =============================================================================
+
 def get_data_and_pipeline(
     filepath='games-data.csv',
-    feature_level='basic',
+    feature_level='medium',
     test_size=0.2,
     random_state=42,
     scale_numeric=True
@@ -26,7 +30,10 @@ def get_data_and_pipeline(
     filepath : str
         Path to the CSV file
     feature_level : str
-        Level of feature engineering: 'none', 'basic', or 'best'
+        Level of feature engineering: 'none', 'medium', or 'high'
+        - 'none': Raw features with minimal processing
+        - 'medium': Developer grouping + primary genre extraction
+        - 'high': Medium + developer statistics (avg score, game count, std)
     test_size : float
         Proportion of data for test set
     random_state : int
@@ -39,9 +46,9 @@ def get_data_and_pipeline(
     X_train, y_train, X_test, y_test, preprocessor
     """
     
-    # ============================================
-    # 1. LOAD AND BASIC CLEANING (always done)
-    # ============================================
+    # =========================================================================
+    # 1. LOAD AND CLEAN DATA (BEFORE FEATURE ENGINEERING)
+    # =========================================================================
     df = pd.read_csv(filepath)
     
     # Standardize column names
@@ -52,29 +59,55 @@ def get_data_and_pipeline(
                   .str.strip("_")
     )
     
-    # Convert user_score to numeric (handles 'tbd')
+    print(f"Raw dataset loaded: {len(df)} games")
+    
+    # STEP 1: Drop TRUE duplicates FIRST (before any column removal)
+    initial_len = len(df)
+    df = df.drop_duplicates()
+    duplicates_dropped = initial_len - len(df)
+    if duplicates_dropped > 0:
+        print(f"  Dropped {duplicates_dropped} duplicate rows")
+    
+    # STEP 2: Drop rows with 'tbd' user_score immediately
+    if "user_score" in df.columns:
+        tbd_count = (df["user_score"] == 'tbd').sum()
+        if tbd_count > 0:
+            df = df[df["user_score"] != 'tbd'].copy()
+            print(f"  Dropped {tbd_count} rows with 'tbd' user_score")
+    
+    # STEP 3: Convert remaining values to numeric
     if "user_score" in df.columns:
         df["user_score"] = pd.to_numeric(df["user_score"], errors="coerce")
     
-    # Extract release year
+    # STEP 4: Extract release year (unparseable dates become NaN, dropped in Step 6)
     if "r_date" in df.columns:
         df["release_year"] = pd.to_datetime(df["r_date"], errors="coerce").dt.year
-        df["release_year"] = df["release_year"].fillna(df["release_year"].median())
     
-    # Ensure numeric columns
+    # STEP 5: Ensure all required columns are numeric
     for col in ["score", "user_score", "critics", "users", "release_year"]:
         if col in df.columns:
             df[col] = pd.to_numeric(df[col], errors="coerce")
     
-    print(f"Dataset loaded: {len(df)} games")
+    # STEP 6: Drop rows with missing values in base features
+    base_features = ['score', 'user_score', 'critics', 'users', 'release_year', 
+                     'platform', 'genre', 'developer', 'players']
+    base_features = [f for f in base_features if f in df.columns]
+    
+    before_missing = len(df)
+    df = df.dropna(subset=base_features).copy()
+    missing_dropped = before_missing - len(df)
+    if missing_dropped > 0:
+        print(f"  Dropped {missing_dropped} rows with missing values in base features")
+    
+    total_dropped = initial_len - len(df)
+    print(f"\nClean dataset: {len(df)} games (dropped {total_dropped} total rows, {total_dropped/initial_len*100:.2f}%)")
     print(f"Feature engineering level: {feature_level.upper()}")
     
-    # ============================================
+    # =========================================================================
     # 2. FEATURE ENGINEERING (level-dependent)
-    # ============================================
+    # =========================================================================
     
     if feature_level == 'none':
-        # Minimal features - just what's already in the dataset
         numeric_features = ['user_score', 'critics', 'users', 'release_year']
         categorical_features = ['platform', 'genre', 'developer', 'players']
         drop_cols = ['name', 'r_date']
@@ -86,7 +119,7 @@ def get_data_and_pipeline(
         print(f"Numeric features: {numeric_features}")
         print(f"Categorical features: {categorical_features}")
     
-    elif feature_level == 'basic':
+    elif feature_level == 'medium':
         # Developer grouping (reduce cardinality)
         developer_counts = df['developer'].value_counts()
         top_developers = developer_counts[developer_counts >= 20].index
@@ -103,39 +136,35 @@ def get_data_and_pipeline(
         if 'unnamed_0' in df.columns:
             drop_cols.append('unnamed_0')
         
-        print("\n=== BASIC Level ===")
+        print("\n=== MEDIUM Level ===")
         print(f"Developer grouping: {df['developer'].nunique()} → {df['developer_grouped'].nunique()} categories")
         print(f"Primary genres: {df['primary_genre'].nunique()} categories")
         print(f"Numeric features: {numeric_features}")
         print(f"Categorical features: {categorical_features}")
     
-    elif feature_level == 'best':
-        # Primary genre extraction (can do before split - no leakage)
+    elif feature_level == 'high':
+        # Developer grouping (same as MEDIUM)
+        developer_counts = df['developer'].value_counts()
+        top_developers = developer_counts[developer_counts >= 20].index
+        df['developer_grouped'] = df['developer'].apply(
+            lambda x: x if x in top_developers else 'other'
+        )
+        
+        # Primary genre extraction
         df['primary_genre'] = df['genre'].str.split(',').str[0]
         
-        # For 'best', we need to SPLIT FIRST to avoid data leakage
+        # For 'high', we SPLIT FIRST to avoid data leakage
         # Then calculate developer stats from TRAINING data only
-        print("\n=== BEST Level ===")
+        print("\n=== HIGH Level ===")
         print("Using train/test split BEFORE calculating developer statistics (prevents leakage)")
         
-        # Clean and prepare for split - but KEEP developer column for now
-        drop_cols_temp = ['name', 'r_date', 'genre']  # Don't drop developer yet!
+        # Prepare columns to drop (but keep developer for stats calculation temporarily)
+        drop_cols_temp = ['name', 'r_date', 'genre']
         if 'unnamed_0' in df.columns:
             drop_cols_temp.append('unnamed_0')
         
-        # Drop specified columns (keeping developer for stats calculation)
+        # Drop only the columns we don't need
         df_clean = df.drop(columns=[col for col in drop_cols_temp if col in df.columns], errors='ignore')
-        
-        # Drop duplicates and rows with missing target
-        df_clean = df_clean.drop_duplicates()
-        df_clean = df_clean[~df_clean['score'].isna()].copy()
-        
-        # Drop rows with missing values in features we'll use
-        base_features = ['user_score', 'critics', 'users', 'release_year', 
-                        'platform', 'primary_genre', 'players']
-        df_clean = df_clean.dropna(subset=base_features)
-        
-        # Developer column is already in df_clean from the original df
         
         # Split BEFORE calculating developer stats
         train_df, test_df = train_test_split(
@@ -159,7 +188,7 @@ def get_data_and_pipeline(
         train_df = train_df.merge(train_dev_stats, on='developer', how='left')
         test_df = test_df.merge(train_dev_stats, on='developer', how='left')
         
-        # Handle developers in test set not seen in training (rare but possible)
+        # Handle developers in test set not seen in training
         # Fill with global training mean
         global_mean = train_df['dev_avg_score'].mean()
         train_df['dev_avg_score'] = train_df['dev_avg_score'].fillna(global_mean)
@@ -170,7 +199,7 @@ def get_data_and_pipeline(
         test_df['dev_game_count'] = test_df['dev_game_count'].fillna(1)
         test_df['dev_score_std'] = test_df['dev_score_std'].fillna(0)
         
-        # Now drop the developer column (we have the stats)
+        # Now drop the original developer column
         train_df = train_df.drop(columns=['developer'])
         test_df = test_df.drop(columns=['developer'])
         
@@ -179,9 +208,10 @@ def get_data_and_pipeline(
             'user_score', 'critics', 'users', 'release_year',
             'dev_avg_score', 'dev_game_count', 'dev_score_std'
         ]
-        categorical_features = ['platform', 'primary_genre', 'players']
+        categorical_features = ['platform', 'primary_genre', 'players', 'developer_grouped']
         
         print(f"Developer stats features: dev_avg_score, dev_game_count, dev_score_std")
+        print(f"Developer grouping: {df['developer'].nunique()} original → {df['developer_grouped'].nunique()} grouped categories")
         print(f"Primary genres: {df['primary_genre'].nunique()} categories")
         print(f"Numeric features ({len(numeric_features)}): {numeric_features}")
         print(f"Categorical features ({len(categorical_features)}): {categorical_features}")
@@ -203,11 +233,11 @@ def get_data_and_pipeline(
         return X_train, y_train, X_test, y_test, preprocessor
     
     else:
-        raise ValueError(f"Invalid feature_level: '{feature_level}'. Must be 'none', 'basic', or 'best'")
+        raise ValueError(f"Invalid feature_level: '{feature_level}'. Must be 'none', 'medium', or 'high'")
     
-    # ============================================
-    # 3. CREATE PREPROCESSOR AND SPLIT DATA (for 'none' and 'basic' levels)
-    # ============================================
+    # =========================================================================
+    # 3. CREATE PREPROCESSOR AND SPLIT DATA (for 'none' and 'medium' levels)
+    # =========================================================================
     
     X_train, y_train, X_test, y_test, preprocessor = make_dataset_and_preprocessor(
         df=df,
@@ -218,16 +248,20 @@ def get_data_and_pipeline(
         test_size=test_size,
         random_state=random_state,
         scale_numeric=scale_numeric,
-        drop_missing=True  # Drop missing values instead of imputing
+        drop_missing=False  # Already dropped missing values before feature engineering
     )
     
     print(f"\n=== Data Split ===")
-    print(f"Training: {len(X_train)} samples ({len(X_train)/len(df):.1%})")
-    print(f"Test: {len(X_test)} samples ({len(X_test)/len(df):.1%})")
+    print(f"Training: {len(X_train)} samples ({len(X_train)/(len(X_train)+len(X_test)):.1%})")
+    print(f"Test: {len(X_test)} samples ({len(X_test)/(len(X_train)+len(X_test)):.1%})")
     print(f"Total features: {len(numeric_features)} numeric + {len(categorical_features)} categorical")
     
     return X_train, y_train, X_test, y_test, preprocessor
 
+
+# =============================================================================
+# HELPER FUNCTIONS
+# =============================================================================
 
 def basic_clean(
     df: pd.DataFrame,
@@ -236,15 +270,14 @@ def basic_clean(
 ) -> pd.DataFrame:
     """
     Minimal, safe cleaning:
-      - drop duplicate rows
       - drop user-specified junk columns
       - drop columns that are entirely empty
       - drop rows with missing target
+    
+    NOTE: Does NOT drop duplicates - this should be done before calling this function
     """
     if drop_cols:
         df = df.drop(columns=[c for c in drop_cols if c in df.columns], errors="ignore")
-
-    df = df.drop_duplicates()
 
     # drop all-null columns
     all_null = [c for c in df.columns if df[c].isna().all()]
@@ -304,16 +337,16 @@ def build_preprocessor(
     
     if numeric_features:
         if scale_numeric:
-            numeric_pipe = Pipeline(steps=[("scale", StandardScaler())])
+            transformers.append(("num", StandardScaler(), numeric_features))
         else:
-            numeric_pipe = Pipeline(steps=[("passthrough", "passthrough")])
-        transformers.append(("num", numeric_pipe, numeric_features))
+            transformers.append(("num", "passthrough", numeric_features))
     
     if categorical_features:
-        categorical_pipe = Pipeline(steps=[
-            ("onehot", OneHotEncoder(handle_unknown="ignore", sparse_output=True))
-        ])
-        transformers.append(("cat", categorical_pipe, categorical_features))
+        transformers.append((
+            "cat", 
+            OneHotEncoder(handle_unknown="ignore", sparse_output=True), 
+            categorical_features
+        ))
 
     preprocessor = ColumnTransformer(
         transformers=transformers,
@@ -349,7 +382,7 @@ def make_dataset_and_preprocessor(
         raise ValueError("No features found after cleaning/inference. "
                          "Provide numeric_features/categorical_features explicitly.")
 
-    # DROP rows with missing values in features (cleaner than imputation for small amounts)
+    # DROP rows with missing values in features
     if drop_missing:
         initial_len = len(df)
         feature_cols = num_feats + cat_feats
@@ -361,7 +394,7 @@ def make_dataset_and_preprocessor(
     preprocessor = build_preprocessor(num_feats, cat_feats, scale_numeric=scale_numeric)
 
     X = df[num_feats + cat_feats]
-    y = df[target].astype(float)  # ensure numeric target for regression
+    y = df[target].astype(float)
 
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=test_size, random_state=random_state
@@ -369,13 +402,21 @@ def make_dataset_and_preprocessor(
     return X_train, y_train, X_test, y_test, preprocessor
 
 
+# =============================================================================
+# MODEL UTILITIES
+# =============================================================================
+
 def make_model_pipeline(
     model,
     preprocessor: ColumnTransformer
 ) -> Pipeline:
     """
     Attach any sklearn regressor to the shared preprocessor.
-    Example model: LinearRegression(), DecisionTreeRegressor(), RandomForestRegressor(), MLPRegressor(), etc.
+    
+    Example usage:
+        pipeline = make_model_pipeline(LinearRegression(), preprocessor)
+        pipeline.fit(X_train, y_train)
+        predictions = pipeline.predict(X_test)
     """
     return Pipeline(steps=[
         ("preprocess", preprocessor),
@@ -383,15 +424,44 @@ def make_model_pipeline(
     ])
 
 
-def evaluate_regression(y_true, y_pred):
+def evaluate_regression(y_true, y_pred, dataset_name: str = None) -> Dict[str, float]:
     """
-    Compute MAE, RMSE, R^2 (works on old/new sklearn).
+    Compute regression metrics: MAE, RMSE, R².
+    
+    Parameters:
+    -----------
+    y_true : array-like
+        Ground truth target values
+    y_pred : array-like
+        Predicted target values
+    dataset_name : str, optional
+        If provided, prints formatted results
+    
+    Returns:
+    --------
+    dict with keys 'MAE', 'RMSE', 'R2'
+    
+    Example usage:
+        train_metrics = evaluate_regression(y_train, train_pred, "Train")
+        test_metrics = evaluate_regression(y_test, test_pred, "Test")
     """
     mae = mean_absolute_error(y_true, y_pred)
-    # Newer sklearn supports squared=False; older does not.
+    
+    # Handle both old and new sklearn API for RMSE
     try:
         rmse = mean_squared_error(y_true, y_pred, squared=False)
     except TypeError:
-        rmse = mean_squared_error(y_true, y_pred) ** 0.5  # manual sqrt for older versions
+        rmse = mean_squared_error(y_true, y_pred) ** 0.5
+    
     r2 = r2_score(y_true, y_pred)
-    return {"MAE": round(mae, 4), "RMSE": round(rmse, 4), "R2": round(r2, 4)}
+    
+    metrics = {
+        "MAE": round(mae, 4), 
+        "RMSE": round(rmse, 4), 
+        "R2": round(r2, 4)
+    }
+    
+    if dataset_name:
+        print(f"{dataset_name:10s} → R²: {metrics['R2']:.4f}, MAE: {metrics['MAE']:.4f}, RMSE: {metrics['RMSE']:.4f}")
+    
+    return metrics
